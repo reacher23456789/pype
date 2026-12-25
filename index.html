@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hydra Bridge</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;max-width:520px;margin:auto;padding:16px}
+button,label.btn{display:block;box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border:0;border-radius:10px;background:#2f81f7;color:#fff;font-size:16px;text-align:center}
+textarea{width:100%;box-sizing:border-box;height:70px}
+#qr img{width:100%;background:#fff;padding:12px;box-sizing:border-box}
+video{width:100%;border-radius:10px}
+a{color:#58a6ff}
+li{margin:10px 0;word-break:break-all}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h2>Hydra Bridge</h2>
+<p id="status">Connect both devices to the same Wi-Fi or hotspot.</p>
+<div id="start">
+  <button id="host">1. Start on laptop</button>
+  <button id="join">2. Join on phone</button>
+</div>
+<div id="pair" hidden>
+  <div id="qr"></div>
+  <video id="cam" playsinline muted hidden></video>
+  <button id="scan" hidden>Scan the other device's code</button>
+  <details><summary>Camera not working? Use text codes</summary>
+    <p>Your code:</p><textarea id="mine" readonly></textarea>
+    <p>Other device's code:</p><textarea id="theirs"></textarea>
+    <button id="use">Use this code</button>
+  </details>
+</div>
+<div id="share" hidden>
+  <label class="btn">Choose files to send<input id="files" type="file" multiple hidden></label>
+  <ul id="list"></ul>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+let pc, ch, stream, isHost;
+
+async function camera(){
+  // Asking for the camera first also lets the browser share its local network address
+  try{ stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}}); }
+  catch(e){ say('No camera access. Use the text codes.'); }
+}
+function newPeer(){
+  pc = new RTCPeerConnection({iceServers:[]});   // no outside server: local network only
+  pc.onconnectionstatechange = () => {
+    if(['failed','disconnected'].includes(pc.connectionState))
+      say('Connection lost. Check both are on the same network, then reload both.');
+  };
+}
+function gathered(){
+  return new Promise(done => {
+    if(pc.iceGatheringState === 'complete') return done();
+    pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && done());
+    setTimeout(done, 3000);
+  });
+}
+function show(){
+  const code = JSON.stringify(pc.localDescription);
+  const q = qrcode(0,'L'); q.addData(code); q.make();
+  $('qr').innerHTML = q.createImgTag(6,0);
+  $('mine').value = code;
+}
+async function scan(){
+  if(!stream) await camera();
+  if(!stream) return;
+  const v = $('cam'); v.srcObject = stream; v.hidden = false; await v.play();
+  $('qr').hidden = true; $('scan').hidden = true;
+  const c = document.createElement('canvas'), x = c.getContext('2d',{willReadFrequently:true});
+  (function tick(){
+    if(v.hidden) return;
+    if(v.videoWidth){
+      c.width = v.videoWidth; c.height = v.videoHeight; x.drawImage(v,0,0);
+      const r = jsQR(x.getImageData(0,0,c.width,c.height).data, c.width, c.height);
+      if(r && r.data) return got(r.data);
+    }
+    requestAnimationFrame(tick);
+  })();
+}
+function stopCam(){
+  $('cam').hidden = true;
+  if(stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+}
+async function got(text){
+  let d;
+  try{ d = JSON.parse(text); }catch(e){ return say('That code is not valid.'); }
+  if(d.type !== (isHost ? 'answer' : 'offer')) return say('Wrong code. Use the one on the other device.');
+  stopCam();
+  await pc.setRemoteDescription(d);
+  if(isHost){ say('Connecting...'); return; }
+  await pc.setLocalDescription(await pc.createAnswer());
+  await gathered(); show(); $('qr').hidden = false; $('scan').hidden = true;
+  say('Now press Scan on the laptop and point it at this code.');
+}
+$('host').onclick = async () => {
+  isHost = true; $('start').hidden = true; $('pair').hidden = false;
+  await camera(); newPeer();
+  wire(pc.createDataChannel('files'));
+  await pc.setLocalDescription(await pc.createOffer());
+  await gathered(); show();
+  $('scan').hidden = false;
+  say('Scan this with the phone first. Then press Scan here.');
+};
+$('join').onclick = async () => {
+  isHost = false; $('start').hidden = true; $('pair').hidden = false;
+  await camera(); newPeer();
+  pc.ondatachannel = e => wire(e.channel);
+  say("Scan the laptop's code."); scan();
+};
+$('scan').onclick = scan;
+$('use').onclick = () => got($('theirs').value.trim());
+
+let incoming = null, queue = Promise.resolve();
+function item(text){ const li = document.createElement('li'); li.textContent = text; $('list').prepend(li); return li; }
+
+function wire(c){
+  ch = c; ch.binaryType = 'arraybuffer';
+  ch.onopen = () => { stopCam(); $('pair').hidden = true; $('share').hidden = false; say('Connected.'); };
+  ch.onclose = () => say('Disconnected. Reload both devices to pair again.');
+  ch.onmessage = e => {
+    if(typeof e.data === 'string'){
+      const m = JSON.parse(e.data);
+      if(m.name !== undefined) incoming = {...m, parts:[], got:0, li:item('Receiving ' + m.name)};
+      else finish();
+    } else {
+      incoming.parts.push(e.data); incoming.got += e.data.byteLength;
+      incoming.li.textContent = `Receiving ${incoming.name} ${Math.floor(incoming.got/incoming.size*100)}%`;
+    }
+  };
+}
+function finish(){
+  const f = incoming; incoming = null;
+  if(f.got !== f.size){ f.li.textContent = 'Incomplete, send again: ' + f.name; return; }
+  const apk = f.name.toLowerCase().endsWith('.apk');
+  const type = apk ? 'application/vnd.android.package-archive' : f.type;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(f.parts,{type}));
+  a.download = f.name;
+  a.textContent = (apk ? 'Save APK: ' : 'Save: ') + f.name;
+  f.li.textContent = ''; f.li.append(a);
+}
+async function send(file){
+  const li = item('Sending ' + file.name), size = 64*1024;
+  ch.send(JSON.stringify({name:file.name, size:file.size, type:file.type}));
+  ch.bufferedAmountLowThreshold = 1024*1024;
+  for(let at = 0; at < file.size; at += size){
+    const buf = await file.slice(at, at+size).arrayBuffer();
+    if(ch.bufferedAmount > 4*1024*1024) await new Promise(r => ch.onbufferedamountlow = r);
+    ch.send(buf);
+    li.textContent = `Sending ${file.name} ${Math.floor(Math.min(at+size,file.size)/file.size*100)}%`;
+  }
+  ch.send(JSON.stringify({done:true}));
+  li.textContent = 'Sent: ' + file.name;
+}
+$('files').onchange = e => {
+  for(const f of e.target.files) queue = queue.then(() => send(f)).catch(() => say('Sending failed. Pair again.'));
+  e.target.value = '';
+};
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
