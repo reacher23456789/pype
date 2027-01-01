@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pype</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:520px;padding:24px 16px;background:#0a0a0a;color:#eee;font-family:system-ui,sans-serif}
+h1{margin:0;color:#0f0;font-size:34px;text-align:center}
+p{color:#999;text-align:center;margin:6px 0 20px}
+input[type=text]{width:100%;padding:14px;border:1px solid #222;border-radius:12px;background:#111;color:#0f0;font:bold 20px monospace;text-align:center}
+.row{display:flex;gap:8px;margin:8px 0 16px}
+button{flex:1;padding:12px;border:1px solid #0f0;border-radius:12px;background:none;color:#0f0;font-size:15px;font-weight:bold;cursor:pointer}
+button.main{background:#0f0;color:#000}
+#drop{border:2px dashed #2a2a2a;border-radius:16px;padding:36px 16px;text-align:center;background:#111}
+#drop.over{border-color:#0f0;background:#0f1a0f}
+#drop .row{margin:16px 0 0}
+#status{min-height:20px;margin:10px 0}
+#start{text-align:center;padding-top:25vh}
+#start button{width:100%}
+label{display:block;color:#999;font-size:14px;margin-top:16px}
+h2{color:#0f0;font-size:18px}
+li{display:flex;gap:10px;align-items:center;background:#111;border-radius:12px;padding:12px;margin-bottom:8px}
+li div{flex:1;min-width:0;word-break:break-all}
+small{display:block;color:#777}
+li button{flex:none}
+ul{list-style:none;padding:0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<section id="start">
+  <h1>Pype</h1>
+  <p>Share files instantly using a unique Pype ID<br><small>No login. No sign-up. No chat.</small></p>
+  <button id="go" class="main">Continue</button>
+</section>
+<main id="app" hidden>
+<h1>Pype</h1>
+<p>Files delete after 24 hours.</p>
+<label for="me">Your Pype ID (you can change it)</label>
+<input type="text" id="me" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div class="row">
+  <button id="set">Save ID</button>
+  <button id="copy">Copy ID</button>
+</div>
+<label for="to">Send to (separate several IDs with commas)</label>
+<input type="text" id="to" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div class="row"></div>
+<div id="drop">
+  Drop files or folders here
+  <div class="row">
+    <button id="pickFiles">Choose files</button>
+    <button id="pickFolder">Choose folder</button>
+  </div>
+  <input type="file" id="files" multiple hidden>
+  <input type="file" id="folder" webkitdirectory hidden>
+</div>
+<p id="status" role="status"></p>
+<h2>Files for you</h2>
+<div class="row"><button id="all" hidden>Save all</button></div>
+<ul id="list"></ul>
+<p id="empty">No files waiting for you</p>
+</main>
+<script>
+const API = 'https://vgxzzhbyzyyrmcuqkpib.supabase.co/functions/v1/pype';
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const clean = t => t.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+const store = (k, v) => { try { if (v) localStorage['pype_' + k] = v; return localStorage['pype_' + k]; } catch (e) {} };
+const random = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), x => x.toString(16).padStart(2, '0')).join('');
+const key = store('key') || random(24);
+store('key', key);
+let me, files = [], shown = '', queue = Promise.resolve();
+
+async function api(body) {
+  const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || 'Server not reachable');
+  return d;
+}
+async function setMe(v) {
+  v = clean(v);
+  if (v.length < 4) return say('ID needs at least 4 letters or numbers.');
+  try {
+    await api({ action: 'claim', me: v, key });
+  } catch (e) {
+    $('me').value = me || v;
+    return say(e.message);
+  }
+  me = $('me').value = v;
+  store('id', v);
+  files = []; shown = ''; render(); say('Your ID is ' + v); load();
+}
+async function load() {
+  const asked = me;
+  if (!asked) return;
+  try {
+    const d = await api({ action: 'list', me: asked, key });
+    if (asked === me) { files = d.files; render(); }
+  } catch (e) { say(e.message); }
+}
+const sizeText = n => n < 1048576 ? Math.ceil(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+function render() {
+  const ids = files.map(f => f.id).join();
+  $('empty').hidden = files.length > 0;
+  $('all').hidden = files.length < 2;
+  if (ids === shown) return;
+  shown = ids;
+  $('list').replaceChildren(...files.map(f => {
+    const li = document.createElement('li'), info = document.createElement('div'), meta = document.createElement('small'), b = document.createElement('button');
+    info.textContent = f.name;
+    meta.textContent = sizeText(f.size) + ', deletes in ' + Math.max(1, Math.round((f.expires - Date.now()) / 3600000)) + 'h';
+    info.append(meta);
+    b.textContent = 'Save';
+    b.onclick = () => save(f);
+    li.append(info, b);
+    return li;
+  }));
+}
+async function save(f) {
+  try {
+    const blobs = [];
+    for (let i = 0; i < f.urls.length; i++) {
+      say(`Getting ${f.name} ${Math.round(i / f.urls.length * 100)}%`);
+      const r = await fetch(f.urls[i]);
+      if (!r.ok) throw new Error('Could not get ' + f.name);
+      blobs.push(await r.blob());
+    }
+    const apk = f.name.toLowerCase().endsWith('.apk');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(blobs, { type: apk ? 'application/vnd.android.package-archive' : 'application/octet-stream' }));
+    a.download = f.name.split('/').pop();
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    say('Saved ' + f.name);
+  } catch (e) { say(e.message); }
+}
+async function upload(file, name, to) {
+  const s = await api({ action: 'start', to, name, size: file.size });
+  const urls = [];
+  for (let i = 0; i < s.ids.length; i++) {
+    say(`Sending ${name} ${Math.round(i / s.ids.length * 100)}%`);
+    const form = new FormData();
+    form.append('upload_preset', s.preset);
+    form.append('public_id', s.ids[i]);
+    form.append('file', file.slice(i * s.chunk, (i + 1) * s.chunk), 'part');
+    const r = await fetch(`https://api.cloudinary.com/v1_1/${s.cloud}/raw/upload`, { method: 'POST', body: form });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error?.message || 'Upload failed');
+    urls.push(d.secure_url);
+  }
+  await api({ action: 'done', files: s.files, urls });
+}
+function send(items) {
+  const to = $('to').value.split(/[\s,]+/).map(clean).filter(Boolean);
+  if (!to.length) return say('Enter the ID you are sending to first.');
+  queue = queue.then(async () => {
+    const failed = [];
+    for (const [file, name] of items) {
+      try { await upload(file, name, to); await load(); }
+      catch (e) { failed.push(name + ' (' + e.message + ')'); }
+    }
+    say(failed.length ? 'Not sent: ' + failed.join(', ') : 'Sent');
+  });
+}
+async function walk(entry, path, out) {
+  if (entry.isFile) {
+    out.push([await new Promise((ok, no) => entry.file(ok, no)), path + entry.name]);
+    return;
+  }
+  const reader = entry.createReader();
+  for (;;) {
+    const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+    if (!batch.length) return;
+    for (const child of batch) await walk(child, path + entry.name + '/', out);
+  }
+}
+const drop = $('drop');
+addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) drop.classList.remove('over'); });
+addEventListener('drop', async e => {
+  e.preventDefault();
+  drop.classList.remove('over');
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+  const plain = [...e.dataTransfer.files];
+  const out = [];
+  try {
+    for (const entry of entries) await walk(entry, '', out);
+  } catch (err) { return say('Could not read that folder.'); }
+  send(entries.length ? out : plain.map(f => [f, f.name]));
+});
+const picked = e => { send([...e.target.files].map(f => [f, f.webkitRelativePath || f.name])); e.target.value = ''; };
+$('files').onchange = $('folder').onchange = picked;
+$('pickFiles').onclick = () => $('files').click();
+$('pickFolder').onclick = () => $('folder').click();
+$('go').onclick = () => {
+  $('start').hidden = true;
+  $('app').hidden = false;
+  setMe(store('id') || 'pype-' + random(3));
+};
+$('set').onclick = () => setMe($('me').value);
+$('me').onkeydown = e => { if (e.key === 'Enter') setMe($('me').value); };
+$('copy').onclick = () => navigator.clipboard.writeText(me).then(() => say('ID copied'), () => say('Press and hold your ID to copy it.'));
+$('all').onclick = async () => { for (const f of files.slice()) await save(f); };
+setInterval(() => { if (!document.hidden) load(); }, 5000);
+</script>
+</body>
+</html>
